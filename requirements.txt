@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+python-multipart
+pillow
+pytesseract
+pdf2image
+python-dotenv
+requests
