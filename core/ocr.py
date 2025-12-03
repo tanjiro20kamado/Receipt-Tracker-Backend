@@ -1,0 +1,68 @@
+import io
+import os
+import base64
+import requests
+from PIL import Image
+from pdf2image import convert_from_bytes
+
+OCR_API_KEY = os.getenv("OCR_API_KEY", "K87899142388957")  # Free tier key as fallback
+OCR_SPACE_URL = "https://api.ocr.space/parse/image"
+
+def ocr_image_from_bytes(img_bytes: bytes) -> str:
+    """Extract text from image using OCR.space API"""
+    try:
+        # Encode image to base64
+        encoded_image = base64.b64encode(img_bytes).decode('utf-8')
+        
+        # Prepare request payload
+        payload = {
+            "base64Image": f"data:image/png;base64,{encoded_image}",
+            "language": "eng",
+            "isOverlayRequired": False,
+            "detectOrientation": True,
+            "scale": True,
+            "OCREngine": 2  # Engine 2 is more accurate
+        }
+        
+        headers = {
+            "apikey": OCR_API_KEY
+        }
+        
+        # Call OCR.space API
+        response = requests.post(OCR_SPACE_URL, data=payload, headers=headers)
+        response.raise_for_status()
+        
+        result = response.json()
+        
+        # Extract text from response
+        if result.get("IsErroredOnProcessing") == False:
+            parsed_results = result.get("ParsedResults", [])
+            if parsed_results:
+                return parsed_results[0].get("ParsedText", "")
+        else:
+            error_msg = result.get("ErrorMessage", ["Unknown error"])
+            return f"[OCR_ERROR] {error_msg[0] if isinstance(error_msg, list) else error_msg}"
+        
+        return ""
+    except Exception as e:
+        return f"[OCR_ERROR] {str(e)}"
+
+def ocr_pdf_from_bytes(pdf_bytes: bytes) -> str:
+    """Extract text from PDF by converting to images and using Google Vision API"""
+    try:
+        pages = convert_from_bytes(pdf_bytes)
+        text = ""
+        
+        for page in pages:
+            # Convert PIL Image to bytes
+            img_byte_arr = io.BytesIO()
+            page.save(img_byte_arr, format='PNG')
+            img_byte_arr = img_byte_arr.getvalue()
+            
+            # Use Google Vision API for each page
+            page_text = ocr_image_from_bytes(img_byte_arr)
+            text += page_text + "\n"
+        
+        return text
+    except Exception as e:
+        return f"[OCR_PDF_ERROR] {str(e)}"
