@@ -48,7 +48,7 @@ def ocr_image_from_bytes(img_bytes: bytes) -> str:
         return f"[OCR_ERROR] {str(e)}"
 
 def ocr_pdf_from_bytes(pdf_bytes: bytes) -> str:
-    """Extract text from PDF by converting to images and using Google Vision API"""
+    """Extract text from PDF by converting to images and using OCR.space API"""
     try:
         pages = convert_from_bytes(pdf_bytes)
         text = ""
