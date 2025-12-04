@@ -1,7 +1,11 @@
 from dotenv import load_dotenv
 load_dotenv()
+import os
 import re
+import json
+import requests
 from datetime import datetime
+from collections import defaultdict
 from fastapi import FastAPI, UploadFile, File, Depends
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
@@ -87,7 +91,7 @@ async def process_receipt(file: UploadFile = File(...), db: Session = Depends(ge
     if gst_number:
         gst_result = verify_gstin(gst_number)
     else:
-        gst_result = {"valid": False, "message": "GST number not found in receipt"}
+        gst_result = {"valid": None, "message": "GST number not found in receipt"}
 
     merged["gst_verification"] = gst_result
     merged["gst_number_extracted"] = gst_number
@@ -98,6 +102,7 @@ async def process_receipt(file: UploadFile = File(...), db: Session = Depends(ge
         flags.append("VALID_GST")
     elif gst_result.get("valid") == False:
         flags.append("INVALID_GST")
+    # If valid is None, don't add any GST flag (GST not present)
 
     # ----- Fraud Checks -----
     amount_raw = merged.get("total") or ""
@@ -334,5 +339,131 @@ def get_all_receipts_complete(db: Session = Depends(get_db)):
             }
             for r in receipts
         ]
+    }
+
+
+@app.get("/analytics/spending")
+def get_spending_analytics(db: Session = Depends(get_db)):
+    """Analyze spending patterns and get AI-powered insights"""
+    
+    receipts = db.query(Receipt).filter(Receipt.status == "Approved").all()
+    
+    if not receipts:
+        return {"error": "No approved receipts found"}
+    
+    # Calculate category-wise spending
+    category_spending = defaultdict(float)
+    total_spending = 0.0
+    
+    for r in receipts:
+        amount = float(r.total) if r.total else 0.0
+        category = r.category or "Other"
+        category_spending[category] += amount
+        total_spending += amount
+    
+    # Sort by spending (highest first)
+    sorted_categories = sorted(category_spending.items(), key=lambda x: x[1], reverse=True)
+    
+    # Prepare data for AI analysis
+    spending_summary = "\n".join([
+        f"- {cat}: ₹{amount:.2f} ({(amount/total_spending*100):.1f}%)"
+        for cat, amount in sorted_categories
+    ])
+    
+    # Call DeepSeek for insights
+    prompt = f"""
+You are a financial analyst. Analyze this company's spending data and provide actionable insights.
+
+Total Spending: ₹{total_spending:.2f}
+Number of Receipts: {len(receipts)}
+
+Category-wise Breakdown:
+{spending_summary}
+
+Provide:
+1. Top 3 categories where money is flowing most
+2. Potential areas of overspending or concern
+3. 3-5 specific cost-saving suggestions
+4. Any spending patterns that need attention
+
+Format your response as a JSON object with these keys:
+- top_categories: array of top 3 spending categories with amounts
+- concerns: array of potential issues or overspending areas
+- suggestions: array of 3-5 actionable cost-saving recommendations
+- insights: brief overall analysis (2-3 sentences)
+
+Return only valid JSON.
+"""
+
+    deepseek_key = os.getenv('DEEPSEEK_API_KEY')
+    deepseek_url = os.getenv('DEEPSEEK_URL')
+    
+    headers = {
+        "Authorization": f"Bearer {deepseek_key}",
+        "Content-Type": "application/json",
+    }
+    
+    body = {
+        "model": "deepseek-chat",
+        "messages": [{"role": "user", "content": prompt}],
+        "temperature": 0.3,
+        "max_tokens": 1000,
+    }
+    
+    try:
+        response = requests.post(deepseek_url, json=body, headers=headers, timeout=30)
+        response.raise_for_status()
+        result = response.json()
+        ai_content = result["choices"][0]["message"]["content"]
+        
+        # Try to extract JSON from response
+        ai_content = ai_content.strip()
+        if ai_content.startswith("```json"):
+            ai_content = ai_content[7:]
+        if ai_content.startswith("```"):
+            ai_content = ai_content[3:]
+        if ai_content.endswith("```"):
+            ai_content = ai_content[:-3]
+        ai_content = ai_content.strip()
+        
+        # Parse AI response
+        ai_insights = json.loads(ai_content)
+    except requests.exceptions.RequestException as e:
+        ai_insights = {
+            "error": f"API request failed: {str(e)}",
+            "top_categories": [{"category": cat, "amount": round(amt, 2)} for cat, amt in sorted_categories[:3]],
+            "concerns": ["Unable to generate AI analysis - API error"],
+            "suggestions": ["Review spending manually", "Check API configuration"],
+            "insights": "AI analysis unavailable due to API error"
+        }
+    except json.JSONDecodeError as e:
+        ai_insights = {
+            "error": f"Failed to parse AI response: {str(e)}",
+            "top_categories": [{"category": cat, "amount": round(amt, 2)} for cat, amt in sorted_categories[:3]],
+            "concerns": ["Unable to parse AI response"],
+            "suggestions": ["Review spending manually"],
+            "insights": "AI analysis unavailable due to parsing error"
+        }
+    except Exception as e:
+        ai_insights = {
+            "error": f"Unexpected error: {str(e)}",
+            "top_categories": [{"category": cat, "amount": round(amt, 2)} for cat, amt in sorted_categories[:3]],
+            "concerns": [],
+            "suggestions": [],
+            "insights": "Unable to generate AI insights"
+        }
+    
+    return {
+        "total_spending": round(total_spending, 2),
+        "receipt_count": len(receipts),
+        "category_breakdown": [
+            {
+                "category": cat,
+                "amount": round(amount, 2),
+                "percentage": round((amount/total_spending*100), 1)
+            }
+            for cat, amount in sorted_categories
+        ],
+        "ai_insights": ai_insights
     }
  
