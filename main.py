@@ -10,9 +10,7 @@ from sqlalchemy.orm import Session
 from core.ocr import ocr_image_from_bytes, ocr_pdf_from_bytes
 from core.heuristics import heuristic_extract
 from core.deepseek import call_deepseek_for_structured
-from core.fraud_checks import fraud_and_duplicate_checks
-from gst_helper import verify_gstin   
-from storage.memory_store import STORE
+from gst_helper import verify_gstin
 
 # Database imports
 from database import SessionLocal, engine, Base
@@ -101,14 +99,22 @@ async def process_receipt(file: UploadFile = File(...), db: Session = Depends(ge
     elif gst_result.get("valid") == False:
         flags.append("INVALID_GST")
 
-    # ----- Fraud / Duplicate Checks -----
-    checks = fraud_and_duplicate_checks(merged, heur, ocr_text)
-    merged["fraud_flags"] = flags + checks["flags"]
-    merged["duplicate"] = checks["duplicate"]
-
-    # ----- Store in-memory (backward compatibility) -----
-    rid = str(len(STORE) + 1)
-    STORE.append({**merged, "id": rid})
+    # ----- Fraud Checks -----
+    amount_raw = merged.get("total") or ""
+    if isinstance(amount_raw, (int, float)):
+        amount_value = float(amount_raw)
+    else:
+        cleaned = re.sub(r"[^\d.]", "", str(amount_raw))
+        try:
+            amount_value = float(cleaned)
+        except:
+            amount_value = 0.0
+    
+    # Check for high amount
+    if amount_value > 10000:
+        flags.append("high_amount")
+    
+    merged["fraud_flags"] = flags
 
     # ----- Save to Database -----
     # Normalize merchant
@@ -149,7 +155,7 @@ async def process_receipt(file: UploadFile = File(...), db: Session = Depends(ge
     else:
         unique_key = f"{merchant_clean}|{receipt_date}|{total_value}"
     
-    # Check for existing
+    # Check for existing duplicate in database
     existing = db.query(Receipt).filter_by(unique_key=unique_key).first()
     
     # Create new record
@@ -159,10 +165,10 @@ async def process_receipt(file: UploadFile = File(...), db: Session = Depends(ge
         total=total_value,
         category=merged.get("category") or "",
         payment_method=merged.get("payment_method") or "",
-        fraud_flags=",".join(merged["fraud_flags"]),
+        fraud_flags=",".join(flags),
         unique_key=unique_key,
         gst_number=gst_number,
-        is_duplicate=1 if existing else 0,
+        is_duplicate=bool(existing),
         duplicate_of=existing.id if existing else None,
         status="Pending Review" if existing else "Approved"
     )
@@ -171,16 +177,12 @@ async def process_receipt(file: UploadFile = File(...), db: Session = Depends(ge
     db.commit()
     db.refresh(new_receipt)
     
-    merged["id"] = new_receipt.id                          # frontend needs this
-    merged["duplicate"] = bool(existing)                   # true/false
-    merged["duplicate_of"] = existing.id if existing else None
-    merged["status"] = new_receipt.status                  # "Approved" / "Pending Review"
-
     return {
-        "duplicate": merged["duplicate"],
-        "duplicate_of": merged["duplicate_of"],
-        "status": merged["status"],
-        "fraud_flags": merged["fraud_flags"],
+        "id": new_receipt.id,
+        "duplicate": bool(existing),
+        "duplicate_of": existing.id if existing else None,
+        "status": new_receipt.status,
+        "fraud_flags": flags,
         "result": merged
     }
 
@@ -211,10 +213,7 @@ def get_all_receipts(db: Session = Depends(get_db)):
     }
 
 
-@app.get("/receipts/memory")
-def get_memory_receipts():
-    """Get receipts from in-memory store (backward compatibility)"""
-    return {"count": len(STORE), "data": STORE}
+
 
 
 @app.get("/duplicate-pair/{id}")
@@ -288,7 +287,6 @@ def clear_all(db: Session = Depends(get_db)):
     """Clear all data"""
     db.query(Receipt).delete()
     db.commit()
-    STORE.clear()
     return {"message": "All data cleared"}
 @app.get("/receipt/{id}")
 def get_receipt(id: int, db: Session = Depends(get_db)):
@@ -308,5 +306,33 @@ def get_receipt(id: int, db: Session = Depends(get_db)):
             "gst_number": r.gst_number,
             "status": r.status
         }
+    }
+
+
+@app.get("/receipts/all")
+def get_all_receipts_complete(db: Session = Depends(get_db)):
+    """Fetch all receipts with complete schema fields"""
+    receipts = db.query(Receipt).all()
+    
+    return {
+        "count": len(receipts),
+        "data": [
+            {
+                "id": r.id,
+                "merchant": r.merchant,
+                "receipt_date": str(r.receipt_date) if r.receipt_date else None,
+                "total": float(r.total) if r.total else 0.0,
+                "category": r.category,
+                "payment_method": r.payment_method,
+                "is_duplicate": bool(r.is_duplicate),
+                "fraud_flags": r.fraud_flags.split(",") if r.fraud_flags else [],
+                "unique_key": r.unique_key,
+                "duplicate_of": r.duplicate_of,
+                "status": r.status,
+                "admin_comment": r.admin_comment,
+                "gst_number": r.gst_number
+            }
+            for r in receipts
+        ]
     }
  

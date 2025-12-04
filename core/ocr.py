@@ -1,40 +1,31 @@
-import io
 import os
 import base64
 import requests
-from PIL import Image
-from pdf2image import convert_from_bytes
 
-OCR_API_KEY = os.getenv("OCR_API_KEY", "K87899142388957")  # Free tier key as fallback
+OCR_API_KEY = os.getenv("OCR_API_KEY", "K87899142388957")
 OCR_SPACE_URL = "https://api.ocr.space/parse/image"
 
 def ocr_image_from_bytes(img_bytes: bytes) -> str:
     """Extract text from image using OCR.space API"""
     try:
-        # Encode image to base64
         encoded_image = base64.b64encode(img_bytes).decode('utf-8')
         
-        # Prepare request payload
         payload = {
             "base64Image": f"data:image/png;base64,{encoded_image}",
             "language": "eng",
             "isOverlayRequired": False,
             "detectOrientation": True,
             "scale": True,
-            "OCREngine": 2  # Engine 2 is more accurate
+            "OCREngine": 2
         }
         
-        headers = {
-            "apikey": OCR_API_KEY
-        }
+        headers = {"apikey": OCR_API_KEY}
         
-        # Call OCR.space API
         response = requests.post(OCR_SPACE_URL, data=payload, headers=headers)
         response.raise_for_status()
         
         result = response.json()
         
-        # Extract text from response
         if result.get("IsErroredOnProcessing") == False:
             parsed_results = result.get("ParsedResults", [])
             if parsed_results:
@@ -48,21 +39,36 @@ def ocr_image_from_bytes(img_bytes: bytes) -> str:
         return f"[OCR_ERROR] {str(e)}"
 
 def ocr_pdf_from_bytes(pdf_bytes: bytes) -> str:
-    """Extract text from PDF by converting to images and using OCR.space API"""
+    """Extract text from PDF using OCR.space API (supports PDF directly)"""
     try:
-        pages = convert_from_bytes(pdf_bytes)
-        text = ""
+        encoded_pdf = base64.b64encode(pdf_bytes).decode('utf-8')
         
-        for page in pages:
-            # Convert PIL Image to bytes
-            img_byte_arr = io.BytesIO()
-            page.save(img_byte_arr, format='PNG')
-            img_byte_arr = img_byte_arr.getvalue()
-            
-            # Use Google Vision API for each page
-            page_text = ocr_image_from_bytes(img_byte_arr)
-            text += page_text + "\n"
+        payload = {
+            "base64Image": f"data:application/pdf;base64,{encoded_pdf}",
+            "language": "eng",
+            "isOverlayRequired": False,
+            "detectOrientation": True,
+            "scale": True,
+            "OCREngine": 2,
+            "filetype": "PDF"
+        }
         
-        return text
+        headers = {"apikey": OCR_API_KEY}
+        
+        response = requests.post(OCR_SPACE_URL, data=payload, headers=headers)
+        response.raise_for_status()
+        
+        result = response.json()
+        
+        if result.get("IsErroredOnProcessing") == False:
+            parsed_results = result.get("ParsedResults", [])
+            text = ""
+            for page_result in parsed_results:
+                text += page_result.get("ParsedText", "") + "\n"
+            return text
+        else:
+            error_msg = result.get("ErrorMessage", ["Unknown error"])
+            return f"[OCR_PDF_ERROR] {error_msg[0] if isinstance(error_msg, list) else error_msg}"
+        
     except Exception as e:
         return f"[OCR_PDF_ERROR] {str(e)}"
