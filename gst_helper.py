@@ -1,7 +1,7 @@
 import os
 import requests
 
-API_KEY = os.getenv("GST_API_KEY", "62c130083e7195774622052614dba256")
+API_KEY = os.getenv("GST_API_KEY", "538fa3c04ccdcb27d3da6c59cd086e0e")
 GSTINCHECK_URL = f"http://sheet.gstincheck.co.in/check/{API_KEY}/{{gstin}}"
 
 def verify_gstin(gstin: str):

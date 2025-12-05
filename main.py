@@ -163,7 +163,29 @@ async def process_receipt(file: UploadFile = File(...), db: Session = Depends(ge
     # Check for existing duplicate in database
     existing = db.query(Receipt).filter_by(unique_key=unique_key).first()
     
-    # Create new record
+    # If duplicate found, don't store - return for admin approval
+    if existing:
+        return {
+            "duplicate": True,
+            "duplicate_of": existing.id,
+            "status": "pending_review",
+            "message": "Duplicate receipt detected. Requires admin approval.",
+            "fraud_flags": flags,
+            "result": merged,
+            "pending_data": {
+                "merchant": merchant_clean,
+                "receipt_date": str(receipt_date),
+                "total": total_value,
+                "category": merged.get("category") or "",
+                "payment_method": merged.get("payment_method") or "",
+                "fraud_flags": ",".join(flags),
+                "unique_key": unique_key,
+                "gst_number": gst_number,
+                "duplicate_of": existing.id
+            }
+        }
+    
+    # Not a duplicate - store directly
     new_receipt = Receipt(
         merchant=merchant_clean,
         receipt_date=receipt_date,
@@ -173,9 +195,9 @@ async def process_receipt(file: UploadFile = File(...), db: Session = Depends(ge
         fraud_flags=",".join(flags),
         unique_key=unique_key,
         gst_number=gst_number,
-        is_duplicate=bool(existing),
-        duplicate_of=existing.id if existing else None,
-        status="Pending Review" if existing else "Approved"
+        is_duplicate=False,
+        duplicate_of=None,
+        status="Approved"
     )
     
     db.add(new_receipt)
@@ -184,9 +206,8 @@ async def process_receipt(file: UploadFile = File(...), db: Session = Depends(ge
     
     return {
         "id": new_receipt.id,
-        "duplicate": bool(existing),
-        "duplicate_of": existing.id if existing else None,
-        "status": new_receipt.status,
+        "duplicate": False,
+        "status": "Approved",
         "fraud_flags": flags,
         "result": merged
     }
@@ -265,7 +286,7 @@ def get_duplicate_pair(id: int, db: Session = Depends(get_db)):
 
 @app.post("/approve/{id}")
 def approve_duplicate(id: int, db: Session = Depends(get_db)):
-    """Approve a duplicate receipt"""
+    """Approve a duplicate receipt that's already in DB"""
     receipt = db.query(Receipt).filter(Receipt.id == id).first()
     if not receipt:
         return {"error": "Receipt not found"}
@@ -273,6 +294,51 @@ def approve_duplicate(id: int, db: Session = Depends(get_db)):
     receipt.status = "Approved"
     db.commit()
     return {"status": "success", "message": "Receipt approved"}
+
+
+@app.post("/approve-pending")
+def approve_pending_duplicate(pending_data: dict, db: Session = Depends(get_db)):
+    """Approve and store a pending duplicate receipt"""
+    try:
+        # Parse date
+        date_str = pending_data.get("receipt_date")
+        receipt_date = None
+        for fmt in ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%m/%d/%Y"]:
+            try:
+                receipt_date = datetime.strptime(date_str, fmt).date()
+                break
+            except:
+                continue
+        
+        if not receipt_date:
+            receipt_date = datetime.today().date()
+        
+        # Create new receipt with Pending Review status
+        new_receipt = Receipt(
+            merchant=pending_data.get("merchant"),
+            receipt_date=receipt_date,
+            total=pending_data.get("total"),
+            category=pending_data.get("category", ""),
+            payment_method=pending_data.get("payment_method", ""),
+            fraud_flags=pending_data.get("fraud_flags", ""),
+            unique_key=pending_data.get("unique_key"),
+            gst_number=pending_data.get("gst_number"),
+            is_duplicate=True,
+            duplicate_of=pending_data.get("duplicate_of"),
+            status="Pending Review"
+        )
+        
+        db.add(new_receipt)
+        db.commit()
+        db.refresh(new_receipt)
+        
+        return {
+            "status": "success",
+            "message": "Duplicate receipt sent for admin review",
+            "id": new_receipt.id
+        }
+    except Exception as e:
+        return {"error": f"Failed to store receipt: {str(e)}"}
 
 
 @app.post("/reject/{id}")
@@ -285,6 +351,15 @@ def reject_duplicate(id: int, db: Session = Depends(get_db)):
     receipt.status = "Rejected - Fraud"
     db.commit()
     return {"status": "success", "message": "Receipt flagged as fraud"}
+
+
+@app.post("/cancel-pending")
+def cancel_pending_duplicate():
+    """Cancel a pending duplicate receipt (don't store it)"""
+    return {
+        "status": "success",
+        "message": "Duplicate receipt cancelled. Not stored in database."
+    }
 
 
 @app.delete("/clear")
